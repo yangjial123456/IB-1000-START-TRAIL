@@ -1,0 +1,134 @@
+# ib_hft_ib_insync.py
+import pandas as pd
+import numpy as np
+from math import floor
+from ib_insync import IB, Stock, MarketOrder, LimitOrder, Order, util
+import time
+from datetime import datetime
+
+# ---------- 指標函數 ----------
+def ema(series, span):
+    return series.ewm(span=span, adjust=False).mean()
+
+def vwap(df):
+    df = df.copy()
+    df['date'] = df['timestamp'].dt.date
+    out = pd.Series(index=df.index, dtype=float)
+    for date, g in df.groupby('date'):
+        tp = (g['high'] + g['low'] + g['close']) / 3.0
+        cum_vol = g['volume'].cumsum()
+        cum_vp = (tp * g['volume']).cumsum()
+        out.loc[g.index] = (cum_vp / cum_vol.replace(0, np.nan)).values
+    return out
+
+# ---------- 風險/頭寸計算 ----------
+def calc_shares(equity, risk_per_trade, stop_loss_pct, entry_price, commission_per_share=0.0, slippage_per_share=0.0):
+    risk_amount = equity * risk_per_trade
+    dollars_risk_per_share = entry_price * stop_loss_pct + commission_per_share + slippage_per_share
+    if dollars_risk_per_share <= 0:
+        return 0
+    shares = floor(risk_amount / dollars_risk_per_share)
+    return max(0, shares)
+
+# ---------- 建立 IB 連線與合約 ----------
+def connect_ib(host='127.0.0.1', port=7497, clientId=1, timeout=10):
+    ib = IB()
+    ib.connect(host, port, clientId, timeout=timeout)
+    return ib
+
+def make_stock_contract(symbol, exchange='SMART', currency='USD', primaryExchange=None):
+    c = Stock(symbol, exchange, currency)
+    if primaryExchange:
+        c.primaryExchange = primaryExchange
+    return c
+
+# ---------- 下 bracket order (limit parent + TP + SL) ----------
+def place_bracket_order(ib, contract, action, quantity, limitPrice, takeProfitPrice, stopLossPrice):
+    """
+    使用 ib_insync 提供的 bracketOrder helper（會回傳3個 Order）
+    之後逐一呼叫 ib.placeOrder(contract, order)
+    注意：parent.Transmit = False, 最後一個 child 的 Transmit = True -> 一次 transmit 全部送出
+    """
+    # ib.bracketOrder(action, quantity, limitPrice, takeProfitPrice, stopLossPrice)
+    bracket = ib.bracketOrder(action, quantity, limitPrice, takeProfitPrice, stopLossPrice)
+    trades = []
+    for o in bracket:
+        trade = ib.placeOrder(contract, o)
+        trades.append(trade)
+    return trades
+
+# ---------- 主策略監控/下單函式（以歷史分鐘資料驅動示例） ----------
+def run_strategy_and_trade(df_minute,
+                           symbol,
+                           ib,
+                           equity=1000.0,
+                           risk_per_trade=0.01,
+                           stop_loss_pct=0.01,
+                           take_profit_pct=0.02,
+                           commission_per_share=0.001,
+                           slippage_per_share=0.01):
+    # 計算指標
+    df = df_minute.copy().reset_index(drop=True)
+    df['timestamp'] = pd.to_datetime(df['timestamp'])
+    df['ema5'] = ema(df['close'], span=5)
+    df['ema20'] = ema(df['close'], span=20)
+    df['vol_ma10'] = df['volume'].rolling(10, min_periods=1).mean()
+    df['vwap'] = vwap(df)
+
+    # 準備合約
+    contract = make_stock_contract(symbol)
+    ib.qualifyContracts(contract)  # 確認合約（必要）
+    print(f"Contract qualified: {contract}")
+
+    # 走資料（模擬逐分鐘檢查）。在實盤若改接實時 tick/bar，保持邏輯相同。
+    for i in range(1, len(df)):
+        row = df.loc[i]
+        prev = df.loc[i-1]
+
+        # 入場條件：ema5 上穿 ema20，價格高於 vwap，量能突增
+        ema_cross = (prev['ema5'] <= prev['ema20']) and (row['ema5'] > row['ema20'])
+        price_above_vwap = row['close'] > row['vwap']
+        vol_spike = row['volume'] > (row['vol_ma10'] * 1.5)
+
+        if ema_cross and price_above_vwap and vol_spike:
+            # 決定下單價格（用當下 close 當 limit entry 的近似；也可改為市價）
+            entry_limit = row['close'] + slippage_per_share  # small cushion to increase fill chance
+            # 計算可下手數
+            shares = calc_shares(equity, risk_per_trade, stop_loss_pct, entry_limit, commission_per_share, slippage_per_share)
+            if shares < 1:
+                print(f"{row['timestamp']}: insufficient shares (shares={shares}) for risk settings.")
+                continue
+
+            # 定義 TP 和 SL 價
+            take_profit_price = entry_limit * (1 + take_profit_pct)
+            stop_loss_price = entry_limit * (1 - stop_loss_pct)
+
+            # 下 bracket order（注意 IB bracket parent 為 LIMIT）
+            try:
+                trades = place_bracket_order(ib, contract, 'BUY', shares, limitPrice=round(entry_limit, 3),
+                                             takeProfitPrice=round(take_profit_price, 3),
+                                             stopLossPrice=round(stop_loss_price, 3))
+                print(f"{row['timestamp']}: placed bracket order BUY {shares} {symbol} @ {entry_limit:.3f} TP {take_profit_price:.3f} SL {stop_loss_price:.3f}")
+                # 在模擬逐筆歷史的情況下，不更新 equity 直到 child fill 回報；實盤應監聽 trade 更新事件
+                # 你可把 trade.filledEvent 加 callback 去更新帳戶 equity / 記錄交易。
+            except Exception as e:
+                print("Order placement failed:", e)
+        # 若要在逐分鐘執行時有延遲、避免超速請稍微 sleep（實盤請根據實際速度與 API 限制調整）
+        # time.sleep(0.01)
+
+# ---------- 用法示例 ----------
+if __name__ == "__main__":
+    # 1) 連線 IB (先啟動 TWS 或 IB Gateway，並開啟 API)
+    ib = connect_ib(host='127.0.0.1', port=7497, clientId=123)
+
+    # 2) 讀入分鐘資料 (示範用，你換成自己的 CSV)
+    df_min = pd.read_csv('minute_data_AAPL.csv', parse_dates=['timestamp'])  # 請自行準備
+    # df_min = df_demo  # 或內建合成資料
+
+    # 3) 執行策略並下單（先在 Paper Trading 上模擬）
+    run_strategy_and_trade(df_min, symbol='AAPL', ib=ib, equity=1000.0,
+                           risk_per_trade=0.01, stop_loss_pct=0.01, take_profit_pct=0.02,
+                           commission_per_share=0.001, slippage_per_share=0.01)
+
+    # 4) 完成後斷線
+    ib.disconnect()
